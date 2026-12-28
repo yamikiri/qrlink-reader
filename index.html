@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>QrLink Reader</title>
+<!-- The page may load and send only to its own address, so images cannot leave the phone except when the person shares them. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' blob:; media-src 'self' blob:; form-action 'none'; base-uri 'none'">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-title" content="QrLink Reader">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light;--bg:#ffffff;--ink:#111516;--soft:#566063;--line:#c9d0d2;--go:#0b57d0;--on-go:#ffffff;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101314;--ink:#f1f4f4;--soft:#a4aeb0;--line:#3a4346;--go:#8ab4ff;--on-go:#0b1a33;--bad:#ffb4ab}}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif}
+main{max-width:640px;margin:0 auto;padding:16px 16px 40px}
+h1{font-size:24px;line-height:1.15;margin:4px 0 12px}
+p{margin:0 0 12px}
+button,.pick{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:0 18px;border-radius:8px;border:1px solid var(--line);background:none;color:var(--ink);font-family:inherit;font-size:16px;font-weight:600;line-height:1.2;cursor:pointer}
+.main{background:var(--go);border-color:var(--go);color:var(--on-go)}
+button:focus-visible,.pick:focus-within{outline:3px solid var(--go);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
+.row>*{flex:1 1 150px}
+.pick input{position:absolute;opacity:0;width:1px;height:1px}
+#view{position:relative;background:#000;border-radius:8px;overflow:hidden;aspect-ratio:1}
+#view video{width:100%;height:100%;object-fit:cover;display:block}
+#view::after{content:"";position:absolute;inset:5%;border:3px solid #fff;border-radius:8px;opacity:.75;pointer-events:none}
+#view.got::after{border-color:#46e08a;border-width:8px;opacity:1}
+#status{font-size:20px;font-weight:700;line-height:1.3;margin:14px 0 8px;min-height:1.3em}
+#status.bad{color:var(--bad)}
+#parts{display:grid;grid-template-columns:repeat(auto-fill,minmax(40px,1fr));gap:4px;margin:0 0 12px;padding:0;list-style:none}
+#parts li{height:36px;display:grid;place-items:center;border:1px solid var(--line);color:var(--soft);font-size:14px;font-variant-numeric:tabular-nums}
+#parts li.have{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:700}
+#picture{display:block;max-width:100%;height:auto;border:1px solid var(--line)}
+#picture.full{max-width:none}
+#frame{overflow:auto;max-height:60vh}
+/* A finished image needs only its own buttons. */
+#result:not([hidden])~#tools,#result:not([hidden])~#parts{display:none}
+small{color:var(--soft);font-size:14px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Read an image from QR codes</h1>
+  <p id="intro">Point the camera at each code in QrLink. Use Next on the computer, or Play, to move through them. Any order works. The image appears when the last code is read. You can also take photos of the codes and choose them here.</p>
+  <p id="install" hidden><b>To keep this as an app:</b> in Safari, tap Share, then <b>Add to Home Screen</b>. It then works without a network.</p>
+  <section id="result" hidden>
+    <div id="frame"><img id="picture" alt="Restored image"></div>
+    <div class="row"><button id="save" class="main">Save image</button><button id="zoom">Actual size</button></div>
+    <p><small id="facts"></small></p>
+  </section>
+  <div id="view" hidden><video id="video" playsinline muted></video></div>
+  <p id="status" role="status" aria-live="polite"></p>
+  <ol id="parts" aria-label="Codes read so far"></ol>
+  <div class="row" id="tools">
+    <button id="camera" class="main">Start camera</button>
+    <label class="pick" id="pick">Choose photos<input id="files" type="file" accept="image/*" multiple></label>
+  </div>
+  <div class="row"><button id="reset" hidden>Start over</button></div>
+  <p><small>The image is rebuilt on this device and is not uploaded.</small></p>
+</main>
+<!-- zxing-wasm 3.1.9 (MIT), which contains ZXing-C++ (Apache License 2.0) -->
+<script src="zxing-reader.js"></script>
+<script src="codec.js"></script>
+<script>
+{
+  const $ = id => document.getElementById(id);
+  const sets = new Map();          // image id -> { total, parts, count }
+  let current = null, stream = null, looping = false, imageUrl = null, fileName = 'image.png', flash = 0, resume = false;
+
+  const reader = fetch('zxing_reader.wasm').then(r => r.arrayBuffer())
+    .then(wasmBinary => ZXingWASM.prepareZXingModule({ overrides: { wasmBinary } }));
+  const scan = async image => (await reader, ZXingWASM).readBarcodes(image, { formats: ['QRCodeModel2'], maxNumberOfSymbols: 8 });
+
+  function say(text, bad) { $('status').textContent = text; $('status').classList.toggle('bad', !!bad); }
+
+  function draw() {
+    const set = sets.get(current);
+    $('reset').hidden = !set;
+    $('parts').replaceChildren(...Array.from({ length: set ? set.total : 0 }, (_, i) => {
+      const li = document.createElement('li');
+      li.textContent = i + 1;
+      if (set.parts[i]) li.className = 'have';
+      li.setAttribute('aria-label', `Code ${i + 1}, ${set.parts[i] ? 'read' : 'not read yet'}`);
+      return li;
+    }));
+  }
+
+  /** Takes the text of one code. Returns true when it was a new part. */
+  function take(text) {
+    const part = QliCodec.parsePart(text);
+    if (!part) {
+      if (text.startsWith('https://') && !sets.size) say('That code only opens the reader. Select Next in QrLink.');
+      return false;
+    }
+    let set = sets.get(part.id);
+    if (!set || set.total !== part.total) sets.set(part.id, set = { total: part.total, parts: [], count: 0, done: false });
+    if (set.done && current === part.id) return false;
+    const isNew = !set.parts[part.index], switched = current !== part.id;
+    if (isNew) { set.parts[part.index] = part.bytes; set.count++; }
+    if (!isNew && !switched) return false;
+    current = part.id;
+    if (switched) $('result').hidden = true;
+    draw();
+    if (set.count === set.total) finish(part.id, set);
+    else say(`Got code ${part.index + 1}. ${set.total - set.count} to go.`);
+    return true;
+  }
+
+  function missing(set) {
+    const list = [];
+    for (let i = 0; i < set.total; i++) if (!set.parts[i]) list.push(i + 1);
+    return list.length > 12 ? list.slice(0, 12).join(', ') + ' and more' : list.join(', ');
+  }
+
+  function finish(id, set) {
+    set.done = true;
+    stopCamera();
+    say('All codes read. Restoring the image…');
+    setTimeout(async () => {
+      try {
+        const image = QliCodec.restore(QliCodec.join(set.parts, id));
+        const canvas = document.createElement('canvas');
+        canvas.width = image.width; canvas.height = image.height;
+        canvas.getContext('2d').putImageData(new ImageData(image.rgba, image.width, image.height), 0, 0);
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+        if (!blob) throw new Error('The image is too large for this phone.');
+        if (imageUrl) URL.revokeObjectURL(imageUrl);
+        imageUrl = URL.createObjectURL(blob);
+        fileName = `qrlink-${id.toString(16).padStart(8, '0')}.png`;
+        $('picture').src = imageUrl;
+        $('picture').blob = blob;
+        $('facts').textContent = `${image.width} × ${image.height} pixels, from ${set.total} ${set.total === 1 ? 'code' : 'codes'}.`;
+        $('result').hidden = false;
+        $('reset').textContent = 'Scan another image';
+        $('intro').hidden = true;
+        say('Image restored.');
+        scrollTo({ top: 0 });
+      } catch (e) {
+        sets.delete(id);
+        current = null;
+        draw();
+        say(e.message, true);
+      }
+    }, 50);
+  }
+
+  // ---- Camera ----
+
+  let starting = false;
+  async function startCamera() {
+    if (starting || stream) return;
+    starting = true;
+    try { await openCamera(); } finally { starting = false; }
+  }
+
+  async function openCamera() {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1440 } } });
+    } catch (e) {
+      say(e.name === 'NotAllowedError'
+        ? 'The camera is not allowed. Close and reopen the app and select Allow, or allow it in the phone\'s Settings, or choose photos of the codes.'
+        : 'The camera could not start. Close other apps that use it and try again, or choose photos of the codes.', true);
+      return;
+    }
+    if (document.hidden) { stopCamera(); resume = true; return; }
+    $('video').srcObject = stream;
+    await $('video').play().catch(() => {});
+    $('view').hidden = false;
+    $('result').hidden = true;
+    $('camera').textContent = 'Stop camera';
+    say('Fill the frame with one code.');
+    if (!looping) loop();
+  }
+
+  function stopCamera() {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null;
+    $('video').srcObject = null;
+    $('view').hidden = true;
+    $('camera').textContent = 'Start camera';
+  }
+
+  async function loop() {
+    looping = true;
+    const canvas = document.createElement('canvas'), g = canvas.getContext('2d', { willReadFrequently: true }), video = $('video');
+    while (stream) {
+      const side = Math.min(video.videoWidth, video.videoHeight);
+      if (side) {
+        // The same square that the page shows.
+        const to = Math.min(side, 1440);
+        if (canvas.width !== to) canvas.width = canvas.height = to;
+        g.drawImage(video, (video.videoWidth - side) / 2, (video.videoHeight - side) / 2, side, side, 0, 0, to, to);
+        try {
+          for (const r of await scan(g.getImageData(0, 0, to, to)))
+            if (stream && take(r.text)) {
+              $('view').classList.add('got');
+              clearTimeout(flash);
+              flash = setTimeout(() => $('view').classList.remove('got'), 350);
+            }
+        } catch (e) { say('The QR reader could not start: ' + e.message, true); stopCamera(); }
+      }
+      await new Promise(r => setTimeout(r, 30));
+    }
+    looping = false;
+  }
+
+  // ---- Photos ----
+
+  async function readPhotos(files) {
+    let unread = 0, n = 0;
+    for (const file of files) {
+      say(`Reading photo ${++n} of ${files.length}…`);
+      let found = false;
+      try {
+        const url = URL.createObjectURL(file), img = new Image();
+        img.src = url;
+        await img.decode();
+        // Large phone photos are tried at two sizes: fine patterns from the screen can hide a code at one of them.
+        for (const most of [2000, 1200, 3200]) {
+          const f = Math.min(1, most / Math.max(img.naturalWidth, img.naturalHeight));
+          const c = document.createElement('canvas');
+          c.width = Math.round(img.naturalWidth * f); c.height = Math.round(img.naturalHeight * f);
+          const g = c.getContext('2d');
+          g.drawImage(img, 0, 0, c.width, c.height);
+          for (const r of await scan(g.getImageData(0, 0, c.width, c.height)))
+            if (QliCodec.parsePart(r.text)) { found = true; take(r.text); }
+          if (found || f === 1) break;
+        }
+        URL.revokeObjectURL(url);
+      } catch (e) { /* not a picture the browser can open */ }
+      if (!found) unread++;
+    }
+    const set = sets.get(current);
+    if (set && set.done) return;
+    const problem = unread ? `${unread} ${unread === 1 ? 'photo has' : 'photos have'} no readable QrLink code. Move closer and avoid glare. ` : '';
+    say(problem + (set ? `Still needed: ${missing(set)}.` : ''), !!unread);
+  }
+
+  $('camera').onclick = () => stream ? (stopCamera(), say('')) : startCamera();
+  $('files').onchange = e => { const files = [...e.target.files]; e.target.value = ''; if (files.length) readPhotos(files); };
+  $('reset').onclick = () => {
+    const restart = !$('result').hidden;
+    $('reset').textContent = 'Start over';
+    sets.clear(); current = null; draw(); say('');
+    $('result').hidden = true; $('intro').hidden = false;
+    if (restart && !$('camera').hidden) startCamera();
+  };
+  $('zoom').onclick = () => { $('zoom').textContent = $('picture').classList.toggle('full') ? 'Fit to screen' : 'Actual size'; };
+  // On a phone the share sheet offers Save Image. Elsewhere the image is downloaded.
+  $('save').onclick = async () => {
+    const file = new File([$('picture').blob], fileName, { type: 'image/png' });
+    if (matchMedia('(pointer:coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] });
+        say('Done. If you chose Save Image, it is in Photos.');
+      } catch (e) {
+        if (e.name !== 'AbortError') say('Sharing did not work. Press and hold the image to save it.', true);
+      }
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = imageUrl; a.download = fileName;
+    a.click();
+    say('Downloaded.');
+  };
+
+  // The camera stops while another app is in front and starts again afterwards.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { resume = !!stream; if (stream) stopCamera(); }
+    else if (resume) { resume = false; startCamera(); }
+  });
+
+  const installed = navigator.standalone || matchMedia('(display-mode:standalone)').matches;
+  $('install').hidden = installed || !('standalone' in navigator); // only Safari on iPhone and iPad has navigator.standalone
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { /* works online only */ });
+
+  // Without a secure address (such as a file opened from storage) browsers offer no camera.
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) {
+    $('camera').hidden = true;
+    $('pick').classList.add('main');
+    $('intro').textContent = 'Take a photo of each code in QrLink, then choose all the photos here. Any order works.';
+  } else startCamera();
+}
+</script>
+</body>
+</html>
