@@ -37,20 +37,27 @@ button:focus-visible,.pick:focus-within{outline:3px solid var(--go);outline-offs
 #picture{display:block;max-width:100%;height:auto;border:1px solid var(--line)}
 #picture.full{max-width:none}
 #frame{overflow:auto;max-height:60vh}
-/* A finished image needs only its own buttons. */
-#result:not([hidden])~#tools,#result:not([hidden])~#parts{display:none}
+#address{margin:0;padding:12px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;max-height:45vh;overflow:auto;-webkit-user-select:text;user-select:text}
+a.main{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:0 18px;border-radius:8px;font-weight:600;line-height:1.2;text-decoration:none}
+a.main:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+/* A finished image or a link needs only its own buttons. */
+#result:not([hidden])~#tools,#result:not([hidden])~#parts,#link:not([hidden])~#tools,#link:not([hidden])~#parts{display:none}
 small{color:var(--soft);font-size:14px}
 </style>
 </head>
 <body>
 <main>
-  <h1>Read an image from QR codes</h1>
-  <p id="intro">Point the camera at each code in QrLink. Use Next on the computer, or Play, to move through them. Any order works. The image appears when the last code is read. You can also take photos of the codes and choose them here.</p>
+  <h1>Read QrLink codes</h1>
+  <p id="intro">Point the camera at the code in QrLink. A link appears at once. For an image, use Next on the computer, or Play, to move through its codes in any order. The image appears when the last one is read. You can also take photos of the codes and choose them here.</p>
   <p id="install" hidden><b>To keep this as an app:</b> in Safari, tap Share, then <b>Add to Home Screen</b>. It then works without a network.</p>
   <section id="result" hidden>
     <div id="frame"><img id="picture" alt="Restored image"></div>
     <div class="row"><button id="save" class="main">Save image</button><button id="zoom">Actual size</button></div>
     <p><small id="facts"></small></p>
+  </section>
+  <section id="link" hidden>
+    <p id="address"></p>
+    <div class="row"><a id="open" class="main" target="_blank" rel="noopener noreferrer">Open link</a><button id="copy">Copy link</button></div>
   </section>
   <div id="view" hidden><video id="video" playsinline muted></video></div>
   <p id="status" role="status" aria-live="polite"></p>
@@ -60,7 +67,7 @@ small{color:var(--soft);font-size:14px}
     <label class="pick" id="pick">Choose photos<input id="files" type="file" accept="image/*" multiple></label>
   </div>
   <div class="row"><button id="reset" hidden>Start over</button></div>
-  <p><small>The image is rebuilt on this device and is not uploaded.</small></p>
+  <p><small>Images and links are read on this device and are not uploaded.</small></p>
 </main>
 <!-- zxing-wasm 3.1.9 (MIT), which contains ZXing-C++ (Apache License 2.0) -->
 <script src="zxing-reader.js"></script>
@@ -89,13 +96,44 @@ small{color:var(--soft);font-size:14px}
     }));
   }
 
-  /** Takes the text of one code. Returns true when it was a new part. */
-  function take(text) {
-    const part = QliCodec.parsePart(text);
-    if (!part) {
-      if (text.startsWith('https://') && !sets.size) say('That code only opens the reader. Select Next in QrLink.');
+  /** The web address in a code, or null. Only http and https count, so a code cannot run a script or start another app. */
+  function webLink(text) {
+    if (!/^https?:\/\//i.test(text) || /[\u0000-\u001f\u007f-\u009f]/.test(text)) return null;
+    try { return new URL(text); } catch (e) { return null; }
+  }
+
+  // The first code of an image in QrLink, from version 0.2.2 and from 0.2.1.
+  const READER_PAGES = ['https://yamikiri.github.io/qrlink-reader/', 'https://claude.ai/artifact/QuYAMUxpYH5kaxw2fh4UQ2'];
+
+  /** Shows the link in a code. Returns true when it did. */
+  function takeLink(text) {
+    const url = webLink(text), set = sets.get(current);
+    if (!url || !$('link').hidden) return false;
+    const opensReader = READER_PAGES.includes(text);
+    if (set && !set.done) {
+      if (!opensReader) say('That code is a link. To read it, select Start over first.');
       return false;
     }
+    if (opensReader) { say('That code only opens the reader. Select Next in QrLink.'); return false; }
+    stopCamera();
+    sets.clear(); current = null; draw();
+    $('address').textContent = text;
+    $('open').href = url.href;
+    $('copy').textContent = 'Copy link';
+    $('result').hidden = true;
+    $('link').hidden = false;
+    $('intro').hidden = true;
+    $('reset').hidden = false;
+    $('reset').textContent = 'Scan another code';
+    say('Link read.');
+    scrollTo({ top: 0 });
+    return true;
+  }
+
+  /** Takes the text of one code. Returns true when it was a new part or a link. */
+  function take(text) {
+    const part = QliCodec.parsePart(text);
+    if (!part) return takeLink(text);
     let set = sets.get(part.id);
     if (!set || set.total !== part.total) sets.set(part.id, set = { total: part.total, parts: [], count: 0, done: false });
     if (set.done && current === part.id) return false;
@@ -135,7 +173,7 @@ small{color:var(--soft);font-size:14px}
         $('picture').blob = blob;
         $('facts').textContent = `${image.width} × ${image.height} pixels, from ${set.total} ${set.total === 1 ? 'code' : 'codes'}.`;
         $('result').hidden = false;
-        $('reset').textContent = 'Scan another image';
+        $('reset').textContent = 'Scan another code';
         $('intro').hidden = true;
         say('Image restored.');
         scrollTo({ top: 0 });
@@ -227,7 +265,7 @@ small{color:var(--soft);font-size:14px}
           const g = c.getContext('2d');
           g.drawImage(img, 0, 0, c.width, c.height);
           for (const r of await scan(g.getImageData(0, 0, c.width, c.height)))
-            if (QliCodec.parsePart(r.text)) { found = true; take(r.text); }
+            if (QliCodec.parsePart(r.text) || webLink(r.text)) { found = true; take(r.text); }
           if (found || f === 1) break;
         }
         URL.revokeObjectURL(url);
@@ -235,7 +273,7 @@ small{color:var(--soft);font-size:14px}
       if (!found) unread++;
     }
     const set = sets.get(current);
-    if (set && set.done) return;
+    if (set && set.done || !$('link').hidden) return;
     const problem = unread ? `${unread} ${unread === 1 ? 'photo has' : 'photos have'} no readable QrLink code. Move closer and avoid glare. ` : '';
     say(problem + (set ? `Still needed: ${missing(set)}.` : ''), !!unread);
   }
@@ -243,13 +281,22 @@ small{color:var(--soft);font-size:14px}
   $('camera').onclick = () => stream ? (stopCamera(), say('')) : startCamera();
   $('files').onchange = e => { const files = [...e.target.files]; e.target.value = ''; if (files.length) readPhotos(files); };
   $('reset').onclick = () => {
-    const restart = !$('result').hidden;
+    const restart = !$('result').hidden || !$('link').hidden;
+    $('link').hidden = true;
     $('reset').textContent = 'Start over';
     sets.clear(); current = null; draw(); say('');
     $('result').hidden = true; $('intro').hidden = false;
     if (restart && !$('camera').hidden) startCamera();
   };
   $('zoom').onclick = () => { $('zoom').textContent = $('picture').classList.toggle('full') ? 'Fit to screen' : 'Actual size'; };
+  $('copy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($('address').textContent);
+      $('copy').textContent = 'Copied';
+      say('Link copied.');
+    } catch (e) { say('Not copied. Press and hold the link to copy it.', true); }
+  };
+
   // On a phone the share sheet offers Save Image. Elsewhere the image is downloaded.
   $('save').onclick = async () => {
     const file = new File([$('picture').blob], fileName, { type: 'image/png' });

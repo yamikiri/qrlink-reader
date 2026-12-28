@@ -1,6 +1,6 @@
 // Keeps the whole app on the phone so that it opens without a network.
 // Change VERSION whenever any file changes; phones then fetch the new files the next time they are online.
-const VERSION = 'qrlink-reader-1';
+const VERSION = 'qrlink-reader-2';
 const FILES = ['./', 'codec.js', 'zxing-reader.js', 'zxing_reader.wasm', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => e.waitUntil(
